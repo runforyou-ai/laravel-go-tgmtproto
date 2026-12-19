@@ -103,14 +103,28 @@ func TestPackageRegistrationAndConfig(t *testing.T) {
 	t.Parallel()
 
 	customDialErr := errors.New("custom dialer invoked")
+	var seenEnvProxy string
 	client := newTestClient(t, map[string]string{
 		"TGMTPROTO_PROXY_URL": "socks5://127.0.0.1:1080",
 	}, func(cfg *tgmtproto.Config) {
+		seenEnvProxy = cfg.DefaultProxyURL
 		cfg.BaseDialer = func(_ context.Context, _, _ string) (net.Conn, error) {
 			return nil, customDialErr
 		}
 		cfg.AvatarMaxBytes = 2 << 20
 	})
+	if seenEnvProxy != "socks5://127.0.0.1:1080" {
+		t.Fatalf("configure 回调期望先读取到环境变量代理，实际 %q", seenEnvProxy)
+	}
+
+	clearedClient := newTestClient(t, map[string]string{
+		"TGMTPROTO_PROXY_URL": "socks5://127.0.0.1:1080",
+	}, func(cfg *tgmtproto.Config) {
+		cfg.DefaultProxyURL = ""
+	})
+	if got := tgmtproto.From(clearedClient.Context()).Config().DefaultProxyURL; got != "" {
+		t.Fatalf("清空 DefaultProxyURL 后期望为空，实际 %q", got)
+	}
 
 	pkg := tgmtproto.From(client.Context())
 	if pkg == nil {

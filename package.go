@@ -1,6 +1,6 @@
 // Package tgmtproto 为 Laravel Go 应用提供基于纯 Go MTProto（github.com/gotd/td）的
 // Telegram 个人号协议扩展包：通过 laravel.Package 接入应用容器、配置、数据库迁移与
-// MTProto updates 状态持久化，并暴露零框架依赖的子包 子包 mtproto（github.com/runforyou-ai/laravel-go-tgmtproto/mtproto）。
+// MTProto updates 状态持久化，并暴露零框架依赖的子包 mtproto（github.com/runforyou-ai/laravel-go-tgmtproto/mtproto）。
 //
 // 在 bootstrap/app.go 中安装扩展包：
 //
@@ -108,16 +108,29 @@ func New(configure ...func(cfg *Config)) *Package {
 }
 
 // Register 幂等解析配置、注册可选数据库迁移并将自身注册到 Laravel Go 应用服务容器中。
+// 配置按默认配置 -> app.Env() 环境变量 -> configure 回调的顺序生效。
 func (p *Package) Register(app *laravel.Registrar) error {
 	cfg := DefaultConfig()
+	if app.Env() != nil && strings.TrimSpace(cfg.ProxyEnv) != "" {
+		cfg.DefaultProxyURL = strings.TrimSpace(app.Env().String(cfg.ProxyEnv, ""))
+	}
+	envProxy := cfg.DefaultProxyURL
+	defaultEnvName := cfg.ProxyEnv
+
 	for _, change := range p.configure {
 		if change != nil {
 			change(&cfg)
 		}
 	}
-	if cfg.DefaultProxyURL == "" && strings.TrimSpace(cfg.ProxyEnv) != "" && app.Env() != nil {
-		cfg.DefaultProxyURL = strings.TrimSpace(app.Env().String(cfg.ProxyEnv, ""))
+	if app.Env() != nil && cfg.ProxyEnv != defaultEnvName && cfg.DefaultProxyURL == envProxy {
+		if envName := strings.TrimSpace(cfg.ProxyEnv); envName != "" {
+			cfg.DefaultProxyURL = strings.TrimSpace(app.Env().String(envName, ""))
+		} else {
+			cfg.DefaultProxyURL = ""
+		}
 	}
+
+	cfg.DefaultProxyURL = strings.TrimSpace(cfg.DefaultProxyURL)
 	cfg.Connection = strings.TrimSpace(cfg.Connection)
 	cfg.RedisConnection = strings.TrimSpace(cfg.RedisConnection)
 	if strings.TrimSpace(cfg.KeyPrefix) == "" {
@@ -162,21 +175,14 @@ func From(ctx context.Context) *Package {
 func (p *Package) Config() Config {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if p.cfg.UpdateStatesTable == "" {
-		return DefaultConfig()
-	}
 	return p.cfg
 }
 
 // Backend 返回当前生效的 MTProto 底层后端实现。
 func (p *Package) Backend() mtproto.Backend {
 	p.mu.RLock()
-	be := p.backend
-	p.mu.RUnlock()
-	if be != nil {
-		return be
-	}
-	return mtproto.NewGotdBackend()
+	defer p.mu.RUnlock()
+	return p.backend
 }
 
 // BuildConfig 将账号级 API 凭据与包级默认代理、底层拨号器和媒体阈值合并为 mtproto.Config。
