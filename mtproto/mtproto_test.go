@@ -184,3 +184,103 @@ func TestOrderedPipeWriterReassembly(t *testing.T) {
 		t.Fatal("expected CheckComplete to fail on missing gap")
 	}
 }
+
+func TestBroadcastChannelParsingAndNotify(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	entities := tg.Entities{
+		Channels: map[int64]*tg.Channel{
+			5001: {
+				ID:         5001,
+				AccessHash: 1111,
+				Title:      "行业公告频道",
+				Username:   "industry_news",
+				Broadcast:  true,
+			},
+			5002: {
+				ID:         5002,
+				AccessHash: 2222,
+				Title:      "官方发布频道",
+				Broadcast:  true,
+			},
+		},
+	}
+	entities.Channels[5002].SetAdminRights(tg.ChatAdminRights{PostMessages: true})
+
+	// 1. 只读广播频道无 FromID 帖子应归属到频道自身，并标记 IsBroadcast=true, CanPost=false
+	msgReadOnly := &tg.Message{
+		ID:      101,
+		PeerID:  &tg.PeerChannel{ChannelID: 5001},
+		Date:    int(now.Unix()),
+		Message: "最新风控公告",
+		Post:    true,
+	}
+	parsedRO, ok := ParseIncomingMessage(msgReadOnly, entities, 999, true, nil)
+	if !ok {
+		t.Fatal("expected broadcast channel post to be parsed")
+	}
+	if !parsedRO.Peer.IsGroup || !parsedRO.Peer.IsBroadcast || parsedRO.Peer.CanPost {
+		t.Fatalf("unexpected readonly broadcast peer: %+v", parsedRO.Peer)
+	}
+	if parsedRO.SenderID != "tg:channel:5001" || parsedRO.SenderName != "行业公告频道" {
+		t.Fatalf("unexpected channel sender: id=%q name=%q", parsedRO.SenderID, parsedRO.SenderName)
+	}
+
+	// 2. 带 PostAuthor 署名的可发帖频道消息应保留署名并标记 CanPost=true
+	msgSigned := &tg.Message{
+		ID:      102,
+		PeerID:  &tg.PeerChannel{ChannelID: 5002},
+		Date:    int(now.Unix()),
+		Message: "系统维护通知",
+		Post:    true,
+	}
+	msgSigned.SetPostAuthor("Alice")
+	parsedSigned, ok := ParseIncomingMessage(msgSigned, entities, 999, true, nil)
+	if !ok {
+		t.Fatal("expected admin broadcast channel post to be parsed")
+	}
+	if !parsedSigned.Peer.IsBroadcast || !parsedSigned.Peer.CanPost {
+		t.Fatalf("expected CanPost=true for admin broadcast channel: %+v", parsedSigned.Peer)
+	}
+	if parsedSigned.SenderID != "tg:channel:5002:author:alice" || parsedSigned.SenderName != "官方发布频道 · Alice" {
+		t.Fatalf("unexpected signed channel sender: id=%q name=%q", parsedSigned.SenderID, parsedSigned.SenderName)
+	}
+
+	// 3. 缺少实体时通过 resolveChannel 识别已知广播频道
+	resolvedOnly, ok := ParseIncomingMessage(&tg.Message{
+		ID:      103,
+		PeerID:  &tg.PeerChannel{ChannelID: 5003},
+		Date:    int(now.Unix()),
+		Message: "增量更新",
+	}, tg.Entities{}, 999, true, func(channelID int64) (int64, bool, bool) {
+		if channelID == 5003 {
+			return 3333, false, true
+		}
+		return 0, false, false
+	})
+	if !ok || !resolvedOnly.Peer.IsBroadcast || resolvedOnly.Peer.AccessHash != 3333 {
+		t.Fatalf("expected known broadcast channel via resolver: ok=%v peer=%+v", ok, resolvedOnly.Peer)
+	}
+
+	// 4. NotifyBroadcasts 全局默认静音解析与 ResolvePeer
+	var ns tg.PeerNotifySettings
+	ns.SetSilent(true)
+	upd, ok := ParseNotifyUpdate(&tg.UpdateNotifySettings{
+		Peer:           &tg.NotifyBroadcasts{},
+		NotifySettings: ns,
+	}, now)
+	if !ok || upd.Scope != NotifyScopeBroadcasts || upd.State != MuteMuted {
+		t.Fatalf("expected NotifyBroadcasts muted, got ok=%v upd=%+v", ok, upd)
+	}
+	defaults := NotifyDefaults{UsersMuted: false, ChatsMuted: false, BroadcastsMuted: true}
+	if !defaults.ResolvePeer(true, true, MuteDefault) {
+		t.Fatal("expected broadcast default muted")
+	}
+	if defaults.ResolvePeer(true, true, MuteUnmuted) {
+		t.Fatal("expected explicit unmuted to override broadcast default")
+	}
+	if defaults.ResolvePeer(true, false, MuteDefault) {
+		t.Fatal("expected megagroup to follow ChatsMuted=false")
+	}
+}
