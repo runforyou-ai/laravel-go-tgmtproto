@@ -122,7 +122,7 @@ func (h *AccessHash) UnmarshalJSON(data []byte) error {
 	return fmt.Errorf("invalid telegram access_hash: %s", s)
 }
 
-// Peer 表示一个 Telegram 1:1 单聊或群聊对端的 MTProto 访问元数据。
+// Peer 表示一个 Telegram 1:1 单聊、群聊或广播频道对端的 MTProto 访问元数据。
 type Peer struct {
 	ExternalChatID   string     `json:"external_chat_id,omitempty"`
 	PeerType         string     `json:"peer_type"`
@@ -131,6 +131,8 @@ type Peer struct {
 	Title            string     `json:"title,omitempty"`
 	Username         string     `json:"username,omitempty"`
 	IsGroup          bool       `json:"is_group"`
+	IsBroadcast      bool       `json:"is_broadcast,omitempty"`
+	CanPost          bool       `json:"can_post,omitempty"`
 	ParticipantCount int        `json:"participant_count,omitempty"`
 	PhotoID          string     `json:"photo_id,omitempty"`
 	PhotoDC          int        `json:"photo_dc,omitempty"`
@@ -243,18 +245,27 @@ const (
 
 // NotifyDefaults 是 Telegram 个人号在官方客户端中的全局默认静音策略。
 type NotifyDefaults struct {
-	UsersMuted bool `json:"users_muted"` // 全部 1:1 单聊（inputNotifyUsers）是否默认静音
-	ChatsMuted bool `json:"chats_muted"` // 全部普通群与超级群（inputNotifyChats）是否默认静音
+	UsersMuted      bool `json:"users_muted"`      // 全部 1:1 单聊（inputNotifyUsers）是否默认静音
+	ChatsMuted      bool `json:"chats_muted"`      // 全部普通群与超级群（inputNotifyChats）是否默认静音
+	BroadcastsMuted bool `json:"broadcasts_muted"` // 全部广播频道（inputNotifyBroadcasts）是否默认静音
 }
 
 // Resolve 结合全局默认策略与单对话覆写状态计算该对话当前是否静音。
 func (d NotifyDefaults) Resolve(isGroup bool, override MuteState) bool {
+	return d.ResolvePeer(isGroup, false, override)
+}
+
+// ResolvePeer 结合全局默认策略与单对话覆写状态计算该对端当前是否静音（区分单聊、群聊与广播频道）。
+func (d NotifyDefaults) ResolvePeer(isGroup, isBroadcast bool, override MuteState) bool {
 	switch override {
 	case MuteMuted:
 		return true
 	case MuteUnmuted:
 		return false
 	default:
+		if isBroadcast {
+			return d.BroadcastsMuted
+		}
 		if isGroup {
 			return d.ChatsMuted
 		}
@@ -266,9 +277,10 @@ func (d NotifyDefaults) Resolve(isGroup bool, override MuteState) bool {
 type NotifyScope string
 
 const (
-	NotifyScopePeer  NotifyScope = "peer"  // 单个 1:1 单聊或群聊的通知设置变更
-	NotifyScopeUsers NotifyScope = "users" // 全部 1:1 单聊的全局默认通知设置变更
-	NotifyScopeChats NotifyScope = "chats" // 全部普通群与超级群的全局默认通知设置变更
+	NotifyScopePeer       NotifyScope = "peer"       // 单个 1:1 单聊、群聊或广播频道的通知设置变更
+	NotifyScopeUsers      NotifyScope = "users"      // 全部 1:1 单聊的全局默认通知设置变更
+	NotifyScopeChats      NotifyScope = "chats"      // 全部普通群与超级群的全局默认通知设置变更
+	NotifyScopeBroadcasts NotifyScope = "broadcasts" // 全部广播频道的全局默认通知设置变更
 )
 
 // NotifyUpdate 是从 MTProto UpdateNotifySettings 解析出的静音设置实时变更事件。

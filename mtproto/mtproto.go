@@ -581,7 +581,7 @@ func (GotdBackend) RunAccount(ctx context.Context, cfg Config, storage session.S
 				slog.WarnContext(ctx, "record telegram channel meta failed", "channel_id", ch.ID, "error", err)
 			}
 		}
-		if cb.OnPeerPhotoChanged == nil || !ch.Megagroup || ch.Left {
+		if cb.OnPeerPhotoChanged == nil || ch.Left || (!ch.Megagroup && !ch.Broadcast) {
 			return nil
 		}
 		pid, pdc, known := extractChatPhoto(ch.Photo, ch.Min)
@@ -1243,9 +1243,10 @@ func (c *gotdLiveClient) ListDialogsPage(ctx context.Context, req DialogsPageReq
 					slog.WarnContext(ctx, "persist channel access_hash failed", "channel_id", ch.ID, "error", err)
 				}
 			}
-			if !ch.Megagroup || ch.Left {
+			if ch.Left || (!ch.Megagroup && !ch.Broadcast) {
 				continue
 			}
+			isBroadcast := ch.Broadcast && !ch.Megagroup
 			if c.gaps != nil && dlg.Pts > 0 && ch.AccessHash != 0 {
 				_ = c.gaps.TrackChannel(ctx, ch.ID, ch.AccessHash, dlg.Pts)
 			}
@@ -1259,6 +1260,8 @@ func (c *gotdLiveClient) ListDialogsPage(ctx context.Context, req DialogsPageReq
 				Title:            ch.Title,
 				Username:         ch.Username,
 				IsGroup:          true,
+				IsBroadcast:      isBroadcast,
+				CanPost:          channelCanPost(ch),
 				ParticipantCount: count,
 				PhotoID:          pid,
 				PhotoDC:          pdc,
@@ -2992,7 +2995,7 @@ func (c *gotdLiveClient) ForwardMessages(ctx context.Context, fromPeer, toPeer P
 	return extractForwardedMessages(upd, msgIDs, rands, dropAuthor, 0), nil
 }
 
-// GetNotifyDefaults 拉取账号在 Telegram 官方客户端中的全局私聊与群聊默认通知静音设置。
+// GetNotifyDefaults 拉取账号在 Telegram 官方客户端中的全局私聊、群聊与广播频道默认通知静音设置。
 func (c *gotdLiveClient) GetNotifyDefaults(ctx context.Context) (NotifyDefaults, error) {
 	now := time.Now().UTC()
 	users, err := c.api.AccountGetNotifySettings(ctx, &tg.InputNotifyUsers{})
@@ -3003,9 +3006,14 @@ func (c *gotdLiveClient) GetNotifyDefaults(ctx context.Context) (NotifyDefaults,
 	if err != nil {
 		return NotifyDefaults{}, WrapTGError(err, "telegram get chats notify settings")
 	}
+	broadcasts, err := c.api.AccountGetNotifySettings(ctx, &tg.InputNotifyBroadcasts{})
+	if err != nil {
+		return NotifyDefaults{}, WrapTGError(err, "telegram get broadcasts notify settings")
+	}
 	return NotifyDefaults{
-		UsersMuted: parseMuteState(*users, now) == MuteMuted,
-		ChatsMuted: parseMuteState(*chats, now) == MuteMuted,
+		UsersMuted:      parseMuteState(*users, now) == MuteMuted,
+		ChatsMuted:      parseMuteState(*chats, now) == MuteMuted,
+		BroadcastsMuted: parseMuteState(*broadcasts, now) == MuteMuted,
 	}, nil
 }
 
@@ -3214,43 +3222,38 @@ func (c *gotdLiveClient) ResolveUsername(ctx context.Context, username string) (
 		}
 		cleanUname := strings.TrimPrefix(strings.TrimSpace(ch.Username), "@")
 		count, _ := ch.GetParticipantsCount()
-		if ch.Broadcast && !ch.Megagroup {
-			return ResolvedUsername{
-				IsBroadcast: true,
-				Target: ExternalLinkTarget{
-					Kind:             LinkTargetBroadcast,
-					Title:            strings.TrimSpace(ch.Title),
-					Username:         cleanUname,
-					ParticipantCount: count,
-					Verified:         ch.Verified,
-					Scam:             ch.Scam,
-					Fake:             ch.Fake,
-				},
-			}, nil
-		}
-		if !ch.Megagroup {
+		if !ch.Megagroup && !ch.Broadcast {
 			return ResolvedUsername{Unsupported: true}, nil
+		}
+		isBroadcast := ch.Broadcast && !ch.Megagroup
+		kind := LinkTargetGroup
+		if isBroadcast {
+			kind = LinkTargetBroadcast
 		}
 		pid, pdc, pknown := extractChatPhoto(ch.Photo, ch.Min)
 		peer := Peer{
-			ExternalChatID: FormatPeerKey("channel", ch.ID),
-			PeerType:       "channel",
-			PeerID:         ch.ID,
-			AccessHash:     AccessHash(ch.AccessHash),
-			Title:          strings.TrimSpace(ch.Title),
-			Username:       cleanUname,
-			IsGroup:        true,
-			PhotoID:        pid,
-			PhotoDC:        pdc,
-			PhotoKnown:     pknown,
+			ExternalChatID:   FormatPeerKey("channel", ch.ID),
+			PeerType:         "channel",
+			PeerID:           ch.ID,
+			AccessHash:       AccessHash(ch.AccessHash),
+			Title:            strings.TrimSpace(ch.Title),
+			Username:         cleanUname,
+			IsGroup:          true,
+			IsBroadcast:      isBroadcast,
+			CanPost:          channelCanPost(ch),
+			ParticipantCount: count,
+			PhotoID:          pid,
+			PhotoDC:          pdc,
+			PhotoKnown:       pknown,
 		}
 		joined := !ch.Left
 		return ResolvedUsername{
 			AlreadyJoined: joined,
+			IsBroadcast:   isBroadcast,
 			RequestNeeded: ch.JoinRequest,
 			Peer:          &peer,
 			Target: ExternalLinkTarget{
-				Kind:             LinkTargetGroup,
+				Kind:             kind,
 				Title:            peer.Title,
 				Username:         cleanUname,
 				ParticipantCount: count,
@@ -3353,28 +3356,27 @@ func (c *gotdLiveClient) extractJoinedPeer(ctx context.Context, upd tg.UpdatesCl
 			if c.accessHasher != nil && ch.AccessHash != 0 && c.selfID > 0 {
 				_ = c.accessHasher.SetChannelAccessHash(ctx, c.selfID, ch.ID, ch.AccessHash)
 			}
-			if ch.Broadcast && !ch.Megagroup {
-				if picked == nil {
-					isBroadcast = true
-				}
-				continue
-			}
-			if ch.Megagroup {
+			if ch.Megagroup || ch.Broadcast {
+				chIsBroadcast := ch.Broadcast && !ch.Megagroup
+				count, _ := ch.GetParticipantsCount()
 				pid, pdc, pknown := extractChatPhoto(ch.Photo, ch.Min)
 				p := Peer{
-					ExternalChatID: FormatPeerKey("channel", ch.ID),
-					PeerType:       "channel",
-					PeerID:         ch.ID,
-					AccessHash:     AccessHash(ch.AccessHash),
-					Title:          strings.TrimSpace(ch.Title),
-					Username:       strings.TrimPrefix(strings.TrimSpace(ch.Username), "@"),
-					IsGroup:        true,
-					PhotoID:        pid,
-					PhotoDC:        pdc,
-					PhotoKnown:     pknown,
+					ExternalChatID:   FormatPeerKey("channel", ch.ID),
+					PeerType:         "channel",
+					PeerID:           ch.ID,
+					AccessHash:       AccessHash(ch.AccessHash),
+					Title:            strings.TrimSpace(ch.Title),
+					Username:         strings.TrimPrefix(strings.TrimSpace(ch.Username), "@"),
+					IsGroup:          true,
+					IsBroadcast:      chIsBroadcast,
+					CanPost:          channelCanPost(ch),
+					ParticipantCount: count,
+					PhotoID:          pid,
+					PhotoDC:          pdc,
+					PhotoKnown:       pknown,
 				}
 				picked = &p
-				isBroadcast = false
+				isBroadcast = chIsBroadcast
 			}
 		case *tg.Chat:
 			if picked == nil && !ch.Deactivated {
@@ -3412,16 +3414,19 @@ func checkedInviteFromChat(cc tg.ChatClass, alreadyJoined bool, _ int) CheckedCh
 		count, _ := ch.GetParticipantsCount()
 		pid, pdc, pknown := extractChatPhoto(ch.Photo, ch.Min)
 		peer := Peer{
-			ExternalChatID: FormatPeerKey("channel", ch.ID),
-			PeerType:       "channel",
-			PeerID:         ch.ID,
-			AccessHash:     AccessHash(ch.AccessHash),
-			Title:          strings.TrimSpace(ch.Title),
-			Username:       cleanUname,
-			IsGroup:        !isBroadcast,
-			PhotoID:        pid,
-			PhotoDC:        pdc,
-			PhotoKnown:     pknown,
+			ExternalChatID:   FormatPeerKey("channel", ch.ID),
+			PeerType:         "channel",
+			PeerID:           ch.ID,
+			AccessHash:       AccessHash(ch.AccessHash),
+			Title:            strings.TrimSpace(ch.Title),
+			Username:         cleanUname,
+			IsGroup:          true,
+			IsBroadcast:      isBroadcast,
+			CanPost:          channelCanPost(ch),
+			ParticipantCount: count,
+			PhotoID:          pid,
+			PhotoDC:          pdc,
+			PhotoKnown:       pknown,
 		}
 		return CheckedChatInvite{
 			AlreadyJoined: alreadyJoined,
@@ -3583,9 +3588,26 @@ func parseNotifyUpdate(u *tg.UpdateNotifySettings, now time.Time) (NotifyUpdate,
 		return NotifyUpdate{Scope: NotifyScopeUsers, State: state}, true
 	case *tg.NotifyChats:
 		return NotifyUpdate{Scope: NotifyScopeChats, State: state}, true
+	case *tg.NotifyBroadcasts:
+		return NotifyUpdate{Scope: NotifyScopeBroadcasts, State: state}, true
 	default:
 		return NotifyUpdate{}, false
 	}
+}
+
+// channelCanPost 判断当前账号在指定超级群或广播频道中是否拥有发帖权限。
+func channelCanPost(ch *tg.Channel) bool {
+	if ch == nil || ch.Left {
+		return false
+	}
+	rights, hasAdmin := ch.GetAdminRights()
+	if ch.Megagroup {
+		if banned, ok := ch.GetDefaultBannedRights(); ok && banned.SendMessages {
+			return ch.Creator || (hasAdmin && rights.PostMessages)
+		}
+		return true
+	}
+	return ch.Creator || (hasAdmin && rights.PostMessages)
 }
 
 // extractMessageID 从 MTProto 发送消息返回的 Updates 中提取真实消息编号。
@@ -3770,8 +3792,8 @@ func parseTGEditEvent(mc tg.MessageClass, e tg.Entities) (MessageEditEvent, bool
 }
 
 // parseTGMessage 将 MTProto 消息对象解析为统一的 IncomingMessage，同时提取对端访问元数据、引用消息、@ 提及、表情回应与媒体信息。
-// filterNonChat 为 true 时自动忽略单向广播频道、Bot、Saved Messages、已注销账号与 Telegram 官方系统号（777000）。
-// 频道实体缺失时，若传入 resolveChannel 回调则尝试通过已知频道元信息识别超级群与 access_hash。
+// filterNonChat 为 true 时自动忽略 Bot、Saved Messages、已注销账号与 Telegram 官方系统号（777000）。
+// 频道实体缺失时，若传入 resolveChannel 回调则通过已知频道元信息还原广播频道/超级群标记与 access_hash。
 func parseTGMessage(
 	mc tg.MessageClass,
 	e tg.Entities,
@@ -3822,7 +3844,7 @@ func parseTGMessage(
 		}
 	case "channel":
 		if ch, ok := e.Channels[peerID]; ok && ch != nil {
-			if filterNonChat && (!ch.Megagroup || ch.Left) {
+			if filterNonChat && (ch.Left || (!ch.Megagroup && !ch.Broadcast)) {
 				return IncomingMessage{}, false
 			}
 			if ch.Noforwards {
@@ -3831,17 +3853,20 @@ func parseTGMessage(
 			peer.AccessHash = AccessHash(ch.AccessHash)
 			peer.Title = ch.Title
 			peer.Username = ch.Username
+			peer.IsBroadcast = ch.Broadcast && !ch.Megagroup
+			peer.CanPost = channelCanPost(ch)
 			peer.PhotoID, peer.PhotoDC, peer.PhotoKnown = extractChatPhoto(ch.Photo, ch.Min)
 		} else if filterNonChat {
 			if resolveChannel != nil {
-				if hash, isMega, known := resolveChannel(peerID); known && isMega {
+				if hash, isMega, known := resolveChannel(peerID); known {
 					if hash != 0 {
 						peer.AccessHash = AccessHash(hash)
 					}
+					peer.IsBroadcast = !isMega
 					break
 				}
 			}
-			// 缺少 Channel 实体且无法确认为超级群时跳过，避免同步公告频道
+			// 缺少 Channel 实体且状态表未知时跳过。
 			return IncomingMessage{}, false
 		}
 	}
@@ -3876,12 +3901,35 @@ func parseTGMessage(
 		}
 	}
 	if senderID == "" && peerType == "user" {
-		senderID = FormatPeerKey("user", peerID)
-		senderName = resolveEntityName("user", peerID, e)
-		if u := e.Users[peerID]; u != nil {
+		sid := peerID
+		if m.Out && selfID > 0 {
+			sid = selfID
+		}
+		senderID = FormatPeerKey("user", sid)
+		senderName = resolveEntityName("user", sid, e)
+		if u := e.Users[sid]; u != nil {
 			senderUsername = strings.TrimPrefix(strings.TrimSpace(u.Username), "@")
 			senderAccessHash = u.AccessHash
 			senderPhotoID, senderPhotoDC, senderPhotoKnown = extractUserPhoto(u)
+		}
+	}
+	if senderID == "" && peerType == "channel" {
+		senderID = FormatPeerKey("channel", peerID)
+		senderName = peer.Title
+		if senderName == "" {
+			senderName = resolveEntityName("channel", peerID, e)
+		}
+		if author, ok := m.GetPostAuthor(); ok && strings.TrimSpace(author) != "" {
+			cleanAuthor := strings.TrimSpace(author)
+			senderID = senderID + ":author:" + strings.ToLower(cleanAuthor)
+			if senderName != "" {
+				senderName = senderName + " · " + cleanAuthor
+			} else {
+				senderName = cleanAuthor
+			}
+		}
+		if ch := e.Channels[peerID]; ch != nil {
+			senderPhotoID, senderPhotoDC, senderPhotoKnown = extractChatPhoto(ch.Photo, ch.Min)
 		}
 	}
 	replyToMsgID := 0
